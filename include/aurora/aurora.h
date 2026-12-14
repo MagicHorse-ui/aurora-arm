@@ -281,7 +281,8 @@ typedef struct {
    * surface, HUD present pass and letterboxing stay at native resolution; only the scene's fragment shading
    * is reduced. Helps fill/present-bound GPUs at high panel resolutions (an Adreno at 1080p, or a Raspberry
    * Pi V3D on a 1080p/4K monitor) while leaving low-res CFW handhelds full-res. The game's logical 640x480
-   * framebuffer is unchanged, so geometry still maps correctly.
+   * framebuffer is unchanged, so geometry still maps correctly. 10-100 = percent of the render size instead of
+   * a divisor (e.g. 40: 256x192 of 640x480), for finer steps on slow GPUs.
    */
   uint32_t renderScale;
 } AuroraConfig;
@@ -333,6 +334,9 @@ void aurora_set_timescale(float scale);
 
 SDL_Window* aurora_get_window();
 AuroraWindowSize aurora_get_window_size();
+/** Override AuroraConfig::renderScale at run time (-1 = back to the config value; 10-100 = percent of the
+ *  render size, as renderScale now also accepts); the resize is deferred to the event thread. */
+void aurora_set_render_scale(int32_t scale);
 
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);

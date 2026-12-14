@@ -22,6 +22,7 @@
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
 #include <tracy/Tracy.hpp>
+#include <atomic>
 
 #if defined(SDL_PLATFORM_ANDROID)
 #include <jni.h>
@@ -55,6 +56,10 @@ SDL_Window* g_window;
 bool g_windowExternal = false; // g_window belongs to the application, not to Aurora
 SDL_Renderer* g_renderer;
 float g_frameBufferScale = 0.f;
+// Run-time render scale (aurora_set_render_scale, e.g. per stage). -1 = AuroraConfig::renderScale, else the same
+// values (0 auto, 1 full, 2-9 divisor, 10-100 percent). Set from the game thread; the resize runs deferred on the event
+// thread.
+std::atomic<int> g_renderScaleOverride{-1};
 bool g_frameBufferAspectFit = false;
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
@@ -530,11 +535,16 @@ AuroraWindowSize get_window_size() {
   // native_fb_* (the presented surface) is left at full resolution and present upscales the smaller EFB.
   // 0 = auto: quarter-res only when the presented surface is >=1080p, so high-res panels (desktop/TV, e.g. a
   // Raspberry Pi on a 1080p/4K monitor) get the fill/present relief while low-res CFW handhelds stay full-res.
-  int scaleDiv = static_cast<int>(g_config.renderScale);
+  const int scaleOverride = g_renderScaleOverride.load(std::memory_order_acquire);
+  int scaleDiv = scaleOverride >= 0 ? scaleOverride : static_cast<int>(g_config.renderScale);
   if (scaleDiv == 0) {
     scaleDiv = (native_fb_w >= 1920 || native_fb_h >= 1080) ? 4 : 1;
   }
-  if (scaleDiv > 1) {
+  if (scaleDiv >= 10 && scaleDiv <= 100) {
+    // 10..100 = percent of the render size (e.g. 40 -> 256x192 of 640x480).
+    fb_w = std::max(1, fb_w * scaleDiv / 100);
+    fb_h = std::max(1, fb_h * scaleDiv / 100);
+  } else if (scaleDiv > 1) {
     fb_w = std::max(1, fb_w / scaleDiv);
     fb_h = std::max(1, fb_h / scaleDiv);
   }
@@ -642,6 +652,17 @@ void set_frame_buffer_scale(float scale) {
     return;
   }
   g_frameBufferScale = scale;
+  request_frame_buffer_resize();
+}
+
+void set_render_scale_override(int scale) {
+  if (scale < 0 || scale > 100) {
+    scale = -1;
+  }
+  if (g_renderScaleOverride.exchange(scale, std::memory_order_acq_rel) == scale) {
+    return;
+  }
+  Log.info("Render scale override {}", scale);
   request_frame_buffer_resize();
 }
 
