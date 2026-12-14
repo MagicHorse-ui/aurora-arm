@@ -1354,13 +1354,23 @@ BOOL DVDOpen(const char* fileName, DVDFileInfo* fileInfo) {
   return DVDFastOpen(entrynum, fileInfo);
 }
 
+// For a game that restores saved state (rollback netplay): it can bring back a DVDFileInfo whose handle a
+// later, undone DVDClose already deleted. With this hook set, DVDClose hands the handle to the game's
+// runtime, which deletes it (aurora_dvd_delete_handle) once no saved state can bring it back.
+extern "C" void (*aurora_dvd_close_hook)(void* handle);
+void (*aurora_dvd_close_hook)(void* handle) = nullptr;
+extern "C" void aurora_dvd_delete_handle(void* handle) { delete static_cast<CommandDataBase*>(handle); }
+
 BOOL DVDClose(DVDFileInfo* fileInfo) {
   if (fileInfo == nullptr) {
     return FALSE;
   }
   s_worker.drain_command(&fileInfo->cb);
   if (fileInfo->cb.userData != nullptr) {
-    delete static_cast<CommandDataBase*>(fileInfo->cb.userData);
+    if (aurora_dvd_close_hook != nullptr)
+      aurora_dvd_close_hook(fileInfo->cb.userData);
+    else
+      delete static_cast<CommandDataBase*>(fileInfo->cb.userData);
     fileInfo->cb.userData = nullptr;
   }
   atomic_store_release(fileInfo->cb.state, DVD_STATE_END);

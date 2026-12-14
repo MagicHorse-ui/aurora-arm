@@ -2,7 +2,9 @@
 
 #include <SDL3/SDL_filesystem.h>
 
+#include <cstring>
 #include <limits>
+#include <vector>
 #include <utility>
 
 #include "../io.hpp"
@@ -35,7 +37,20 @@ bool FileIO::fileRead(void* buf, size_t length, off_t offset) {
     return false;
   }
   auto stream = io::open_file(m_path, "rb");
-  return stream && io::read_at(stream.get(), static_cast<uint64_t>(offset), buf, length);
+  // Read into our own buffer, then copy. The destination is usually game memory, which a rollback
+  // runtime may keep write-protected until the first write touches a page (a user-space write faults once
+  // and the page becomes tracked). A read() system call straight into such a page does not fault: the
+  // kernel returns EFAULT and the card read fails on one device only, which desyncs an online session.
+  // memcpy from user space takes the normal fault path.
+  if (!stream) {
+    return false;
+  }
+  std::vector<uint8_t> tmp(length);
+  if (!io::read_at(stream.get(), static_cast<uint64_t>(offset), tmp.data(), length)) {
+    return false;
+  }
+  std::memcpy(buf, tmp.data(), length);
+  return true;
 }
 
 bool FileIO::fileWrite(const void* buf, size_t length, off_t offset) {
