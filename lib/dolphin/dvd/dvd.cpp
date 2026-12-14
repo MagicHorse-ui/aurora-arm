@@ -20,6 +20,13 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "dvd.hpp"
 
@@ -52,6 +59,7 @@ namespace {
 class CommandDataBase {
 public:
   virtual ~CommandDataBase() = default;
+  std::string path; // named in [dvd-file] slow-read lines
   virtual int64_t read(uint8_t *buf, size_t len) = 0;
   virtual int64_t seek(int64_t offset, int32_t whence) = 0;
 };
@@ -123,7 +131,140 @@ bool isAligned(const void* addr, uintptr_t align) {
   return (reinterpret_cast<uintptr_t>(addr) & (align - 1)) == 0;
 }
 
+// Disc read-ahead + slow-read log. A game that reads the disc synchronously on its game thread (Melee's
+// deterministic online mode, or any blocking DVDRead) stalls for as long as the read takes. Melee's music
+// stream reads the image in 2 MB blocks, about one a minute, and from a handheld's SD card each such read
+// took 80-94 ms: a ~90 ms hitch. posix_fadvise(WILLNEED) did not help on those cards.
+// After a large read (>= 1 MB) at X..X+n, a worker thread reads X+n..X+2n into memory with its own file
+// descriptor; a later read inside that range is a memcpy (or waits for the worker if it is still reading,
+// which is never longer than reading it again). AURORA_DVD_READAHEAD_MB caps the block (default 4, 0 = off).
+// Reads slower than AURORA_DVD_SLOW_MS (default 40, 0 = off) log a [dvd-slow] line (at most 100).
+struct Prefetch {
+  std::mutex lock;
+  std::condition_variable cv;
+  int fd = -1;
+  uint64_t cap = 4ull << 20;
+  std::vector<uint8_t> buf;
+  uint64_t off = 0, len = 0; // range in buf (valid when ready)
+  bool ready = false, busy = false, want = false;
+  uint64_t wantOff = 0, wantLen = 0;
+  unsigned hits = 0;
+  bool started = false;
+};
+// Never destroyed: the worker is detached and blocks on the condition variable, and glibc's
+// pthread_cond_destroy at exit would wait for it forever (the game could not quit).
+Prefetch& s_pf = *new Prefetch;
+double s_slowMs = 40;
+std::atomic<unsigned> s_slowLogged{0};
+
+void prefetchWorker() {
+  std::unique_lock lock(s_pf.lock);
+  for (;;) {
+    s_pf.cv.wait(lock, [] { return s_pf.want; });
+    s_pf.want = false;
+    const uint64_t off = s_pf.wantOff, len = s_pf.wantLen;
+    s_pf.busy = true;
+    s_pf.ready = false;
+    s_pf.off = off;
+    s_pf.len = 0;
+    s_pf.buf.resize(len);
+    uint8_t* dst = s_pf.buf.data();
+    const int fd = s_pf.fd;
+    lock.unlock();
+    uint64_t got = 0;
+#if defined(__linux__)
+    while (got < len) {
+      const ssize_t r = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+      if (r <= 0)
+        break;
+      got += static_cast<uint64_t>(r);
+    }
+#endif
+    lock.lock();
+    s_pf.len = got;
+    s_pf.ready = got > 0;
+    s_pf.busy = false;
+    s_pf.cv.notify_all();
+  }
+}
+
+std::string s_discPath; // reopened by the warm thread
+void readAheadInit(const char* path) {
+  s_discPath = path ? path : "";
+  if (const char* v = std::getenv("AURORA_DVD_READAHEAD_MB"))
+    s_pf.cap = static_cast<uint64_t>(std::strtoul(v, nullptr, 10)) << 20;
+  if (const char* v = std::getenv("AURORA_DVD_SLOW_MS"))
+    s_slowMs = std::strtod(v, nullptr);
+  std::unique_lock lock(s_pf.lock);
+  s_pf.cv.wait(lock, [] { return !s_pf.busy; });
+  s_pf.ready = false;
+  s_pf.want = false;
+#if defined(__linux__)
+  if (s_pf.fd >= 0) {
+    ::close(s_pf.fd);
+    s_pf.fd = -1;
+  }
+  if (s_pf.cap)
+    s_pf.fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (s_pf.fd >= 0 && !s_pf.started) {
+    s_pf.started = true;
+    std::thread(prefetchWorker).detach();
+  }
+#endif
+  std::fprintf(stderr, "[dvd] prefetch up to %llu MB%s, slow-read log over %.0f ms\n",
+               static_cast<unsigned long long>(s_pf.cap >> 20), s_pf.fd >= 0 ? "" : " (off)", s_slowMs);
+}
+
+// Serve offset..offset+len from the prefetch buffer if it holds (or is about to hold) that range.
+bool prefetchServe(uint64_t offset, void* out, size_t len) {
+  if (s_pf.fd < 0)
+    return false;
+  std::unique_lock lock(s_pf.lock);
+  const bool covers = s_pf.busy || s_pf.ready;
+  if (!covers || offset < s_pf.off || offset + len > s_pf.off + (s_pf.busy ? s_pf.wantLen : s_pf.len))
+    return false;
+  s_pf.cv.wait(lock, [] { return !s_pf.busy; });
+  if (!s_pf.ready || offset + len > s_pf.off + s_pf.len)
+    return false;
+  std::memcpy(out, s_pf.buf.data() + (offset - s_pf.off), len);
+  ++s_pf.hits;
+  return true;
+}
+
+void readAheadAfter(uint64_t offset, size_t len, double ms, bool hit) {
+  if (s_slowMs > 0 && ms >= s_slowMs && s_slowLogged.fetch_add(1) < 100)
+    std::fprintf(stderr, "[dvd-slow] %zu bytes at 0x%llx took %.1f ms%s\n", len,
+                 static_cast<unsigned long long>(offset), ms, hit ? " (prefetched)" : "");
+  if (s_pf.fd < 0 || len < (1u << 20))
+    return;
+  std::lock_guard lock(s_pf.lock);
+  const uint64_t next = offset + len;
+  if (s_pf.busy || (s_pf.ready && s_pf.off == next))
+    return;
+  s_pf.wantOff = next;
+  s_pf.wantLen = std::min<uint64_t>(len, s_pf.cap);
+  s_pf.want = true;
+  s_pf.cv.notify_all();
+}
+
 int64_t sdlStreamReadAt(void* userData, uint64_t offset, void* out, size_t len) {
+  const auto started = std::chrono::steady_clock::now();
+  bool hit = false;
+  struct After {
+    uint64_t offset;
+    size_t len;
+    std::chrono::steady_clock::time_point started;
+    bool& hit;
+    ~After() {
+      readAheadAfter(offset, len,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
+                     hit);
+    }
+  } after{offset, len, started, hit};
+  if (out != nullptr && len > 0 && prefetchServe(offset, out, len)) {
+    hit = true;
+    return static_cast<int64_t>(len);
+  }
   auto* io = static_cast<SDL_IOStream*>(userData);
   if (io == nullptr || out == nullptr ||
       offset > static_cast<uint64_t>(std::numeric_limits<Sint64>::max())) {
@@ -141,6 +282,24 @@ int64_t sdlStreamReadAt(void* userData, uint64_t offset, void* out, size_t len) 
     if (read == 0) {
       break;
     }
+    total += read;
+  }
+  return static_cast<int64_t>(total);
+}
+
+// The warm thread's reader: same as sdlStreamReadAt without the prefetch buffer or slow-read log.
+int64_t sdlStreamReadAtPlain(void* userData, uint64_t offset, void* out, size_t len) {
+  auto* io = static_cast<SDL_IOStream*>(userData);
+  if (io == nullptr || out == nullptr || offset > static_cast<uint64_t>(std::numeric_limits<Sint64>::max()))
+    return -1;
+  if (SDL_SeekIO(io, static_cast<Sint64>(offset), SDL_IO_SEEK_SET) < 0)
+    return -1;
+  size_t total = 0;
+  auto* dst = static_cast<uint8_t*>(out);
+  while (total < len) {
+    const size_t read = SDL_ReadIO(io, dst + total, len - total);
+    if (read == 0)
+      break;
     total += read;
   }
   return static_cast<int64_t>(total);
@@ -234,6 +393,20 @@ s32 readFromHandle(CommandDataBase* handle, void* out, s32 length, s32 offset, u
     return DVD_RESULT_FATAL_ERROR;
   }
 
+  // Name the file behind slow reads (AURORA_DVD_SLOW_MS, same budget as [dvd-slow]).
+  const auto fileStart = std::chrono::steady_clock::now();
+  struct FileLog {
+    CommandDataBase* h;
+    s32 off;
+    s32 len;
+    std::chrono::steady_clock::time_point t0;
+    ~FileLog() {
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (s_slowMs > 0 && ms >= s_slowMs && s_slowLogged.fetch_add(1) < 100)
+        std::fprintf(stderr, "[dvd-file] %s off=%d len=%d took %.1f ms\n", h->path.empty() ? "?" : h->path.c_str(), off,
+                     len, ms);
+    }
+  } fileLog{handle, offset, length, fileStart};
   u8* writePtr = static_cast<u8*>(out);
   s32 totalRead = 0;
   s32 remaining = length;
@@ -659,6 +832,7 @@ bool aurora_dvd_open(const char* disc_path) {
   if (io == nullptr) {
     return false;
   }
+  readAheadInit(disc_path);
 
   const NodDiscStream stream{
       .user_data = io,
@@ -707,6 +881,77 @@ bool aurora_dvd_open(const char* disc_path) {
   s_initialized = true;
   s_worker.start();
   return true;
+}
+
+// Warm the OS page cache for files the game will read later. When a blocking read loads a file on
+// demand mid-match (Melee: Zelda <-> Sheik transform loads the partner's PlSk/PlZd files), a cold SD card
+// can stall the game thread ~0.5 s. A detached thread opens its OWN nod instance on the same image (no
+// shared state with the game's reader), reads every root file whose name starts with one of the prefixes
+// and discards the data, so the game's later reads come from RAM. Timing only, never data.
+// AURORA_DVD_WARM=0 turns it off.
+void aurora_dvd_warm_prefixes(const char* const* prefixes, int count) {
+  static const bool on = [] {
+    const char* v = std::getenv("AURORA_DVD_WARM");
+    return !(v && v[0] == '0');
+  }();
+  if (!on || prefixes == nullptr || count <= 0 || s_discPath.empty())
+    return;
+  std::vector<std::pair<std::string, s32>> files;
+  {
+    std::lock_guard lock(s_fstLock);
+    for (const auto& e : s_fstEntries) {
+      if (e.isDir || e.isOverlay)
+        continue;
+      for (int i = 0; i < count; ++i)
+        if (prefixes[i] && e.name.rfind(prefixes[i], 0) == 0) {
+          files.emplace_back(e.name, e.origEntryNum);
+          break;
+        }
+    }
+  }
+  if (files.empty())
+    return;
+  static std::atomic<bool> busy{false};
+  if (busy.exchange(true))
+    return;
+  const std::string path = s_discPath;
+  std::thread([files = std::move(files), path] {
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t bytes = 0;
+    SDL_IOStream* io = SDL_IOFromFile(path.c_str(), "rb");
+    NodHandle* disc = nullptr;
+    NodHandle* part = nullptr;
+    if (io != nullptr) {
+      const NodDiscStream stream{
+          .user_data = io, .read_at = sdlStreamReadAtPlain, .stream_len = sdlStreamLen, .close = sdlStreamClose};
+      const NodDiscOptions options{.preloader_threads = 1};
+      if (nod_disc_open_stream(&stream, &options, &disc) == NOD_RESULT_OK && disc != nullptr)
+        nod_disc_open_partition_kind(disc, NOD_PARTITION_KIND_DATA, nullptr, &part);
+    }
+    if (part != nullptr) {
+      std::vector<uint8_t> buf(1u << 20);
+      for (const auto& [name, entry] : files) {
+        NodHandle* h = nullptr;
+        if (nod_partition_open_file(part, entry, &h) != NOD_RESULT_OK || h == nullptr)
+          continue;
+        for (;;) {
+          const int64_t n = nod_read(h, buf.data(), buf.size());
+          if (n <= 0)
+            break;
+          bytes += static_cast<size_t>(n);
+        }
+        nod_free(h);
+      }
+    }
+    if (part != nullptr)
+      nod_free(part);
+    if (disc != nullptr)
+      nod_free(disc); // closes the stream; on a failed open the handle is left (rare, tiny)
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[dvd-warm] %zu files, %zu kB in %.0f ms (%s...)\n", files.size(), bytes / 1024, ms,
+                 files.empty() ? "" : files.front().first.c_str());
+    busy.store(false);
+  }).detach();
 }
 
 void aurora_dvd_close(void) {
@@ -1092,7 +1337,9 @@ BOOL DVDFastOpen(s32 entrynum, DVDFileInfo* fileInfo) {
       return FALSE;
     }
 
-    fileInfo->cb.userData = new CommandDataNod(handle);
+    auto* data = new CommandDataNod(handle);
+    data->path = build_path(fstIndex);
+    fileInfo->cb.userData = data;
   }
 
   atomic_store_release(fileInfo->cb.state, DVD_STATE_END);

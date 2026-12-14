@@ -21,6 +21,12 @@ bool aurora_dvd_open(const char* disc_path);
 void aurora_dvd_close(void);
 
 /**
+ * Read (and discard) every root file whose name starts with one of the prefixes on a background
+ * thread with its own disc reader, so later reads of them come from the OS page cache. Timing only.
+ */
+void aurora_dvd_warm_prefixes(const char* const* prefixes, int count);
+
+/**
  * OVERLAY FILES!
  *
  * Overlay files allow you to replace and add ("overlay") files that are present in the loaded DVD.
