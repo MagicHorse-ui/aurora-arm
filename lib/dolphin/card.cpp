@@ -1,7 +1,13 @@
 #include "dolphin/card.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 
 #include "aurora/card.h"
 #include "../internal.hpp"
@@ -89,6 +95,139 @@ size_t copy_path(const std::filesystem::path& path, char* buffer, const size_t c
 }
 } // namespace
 
+// CARDProbe cache. Melee probes the cards from its 60 Hz pad-poll alarm (three CARDProbe calls per poll),
+// and each probe is a stat() or two on the card's folder or file. While the SD card is busy writing
+// (pipeline cache saves, logs), a stat can wait on the file system for hundreds of ms, and the game thread
+// waits with it (measured on an H700 handheld: pad-poll alarm 105-1120 ms in matches). Now the probe answers
+// from a cache that a background thread refreshes every AURORA_CARD_PROBE_MS (default 1000; 0 = a real probe
+// on every call, the old behaviour). Any card change (init, path, format, create, delete, mount...) drops
+// the cache. Right after a change, the previous answer for the same path and card type is still served
+// while the background thread re-probes (a new folder is seen within ~100 ms).
+// Probes slower than 20 ms are logged as [card-probe] lines (at most 100).
+namespace {
+enum ProbeKind : int { ProbeGci = 0, ProbeRaw = 1 };
+struct ProbeCache {
+  std::mutex lock; // never held during a stat
+  unsigned gen = 1;
+  unsigned cachedGen[2] = {0, 0};
+  aurora::card::ProbeResults result[2]{};
+  std::filesystem::path path[2];
+  int kind[2] = {ProbeGci, ProbeGci};
+  std::chrono::steady_clock::time_point at[2]{};
+  bool want[2] = {false, false};
+  bool started = false;
+  std::atomic<unsigned> slowLogged{0};
+};
+// Never destroyed: the refresh thread is detached (a destroyed mutex under it would hang the exit).
+ProbeCache& s_probe = *new ProbeCache;
+long long probe_period_ms() {
+  static const long long v = [] {
+    const char* e = std::getenv("AURORA_CARD_PROBE_MS");
+    return e && *e ? std::strtoll(e, nullptr, 10) : 1000LL;
+  }();
+  return v;
+}
+aurora::card::ProbeResults probe_path(const std::filesystem::path& path, int kind) {
+  std::error_code ec;
+  if (kind == ProbeGci) {
+    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_directory(path, ec))
+      return {aurora::card::ECardResult::NOCARD, 0, 0};
+    return {aurora::card::ECardResult::READY, static_cast<uint32_t>(aurora::card::ECardSize::Card2043Mb),
+            aurora::card::BlockSize};
+  }
+  if (!std::filesystem::exists(path, ec))
+    return {aurora::card::ECardResult::NOCARD, 0, 0};
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec)
+    return {aurora::card::ECardResult::NOCARD, 0, 0};
+  return {aurora::card::ECardResult::READY,
+          static_cast<uint32_t>(size / aurora::card::BlockSize) / aurora::card::MbitToBlocks, aurora::card::BlockSize};
+}
+void probe_note_slow(int chan, double ms, const char* where) {
+  if (ms >= 20.0 && s_probe.slowLogged.fetch_add(1) < 100)
+    std::fprintf(stderr, "[card-probe] chan %d took %.1f ms (%s)\n", chan, ms, where);
+}
+void probe_invalidate() {
+  std::lock_guard lk(s_probe.lock);
+  ++s_probe.gen;
+}
+struct ProbeInvalidate {
+  ProbeInvalidate() { probe_invalidate(); }
+  ~ProbeInvalidate() { probe_invalidate(); }
+};
+void probe_refresher() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto period = std::chrono::milliseconds(probe_period_ms());
+    for (int chan = 0; chan < 2; ++chan) {
+      std::filesystem::path path;
+      int kind;
+      unsigned gen;
+      {
+        std::lock_guard lk(s_probe.lock);
+        if (!s_probe.want[chan] ||
+            (s_probe.cachedGen[chan] == s_probe.gen && std::chrono::steady_clock::now() - s_probe.at[chan] < period))
+          continue;
+        path = s_probe.path[chan];
+        kind = s_probe.kind[chan];
+        gen = s_probe.gen;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto result = probe_path(path, kind);
+      const auto t1 = std::chrono::steady_clock::now();
+      probe_note_slow(chan, std::chrono::duration<double, std::milli>(t1 - t0).count(), "background");
+      std::lock_guard lk(s_probe.lock);
+      if (s_probe.gen != gen)
+        continue; // the card changed meanwhile: the next call probes for real
+      s_probe.result[chan] = result;
+      s_probe.cachedGen[chan] = gen;
+      s_probe.at[chan] = t1;
+    }
+  }
+}
+aurora::card::ProbeResults probe_card(const s32 chan) {
+  const auto& card = GET_CARD(chan);
+  if (probe_period_ms() <= 0)
+    return card->probeCardFile(cardPaths[chan]);
+  {
+    std::lock_guard lk(s_probe.lock);
+    if (s_probe.cachedGen[chan] == s_probe.gen) {
+      s_probe.want[chan] = true;
+      return s_probe.result[chan];
+    }
+  }
+  const int kind = dynamic_cast<aurora::card::CardGciFolder*>(card.get()) != nullptr ? ProbeGci : ProbeRaw;
+  const std::filesystem::path path = cardPaths[chan];
+  unsigned gen;
+  {
+    std::lock_guard lk(s_probe.lock);
+    if (s_probe.cachedGen[chan] != 0 && s_probe.path[chan] == path && s_probe.kind[chan] == kind) {
+      s_probe.want[chan] = true;
+      return s_probe.result[chan];
+    }
+    gen = s_probe.gen;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto result = card->probeCardFile(path);
+  const auto t1 = std::chrono::steady_clock::now();
+  probe_note_slow(chan, std::chrono::duration<double, std::milli>(t1 - t0).count(), "game");
+  std::lock_guard lk(s_probe.lock);
+  if (s_probe.gen == gen) {
+    s_probe.result[chan] = result;
+    s_probe.path[chan] = path;
+    s_probe.kind[chan] = kind;
+    s_probe.cachedGen[chan] = gen;
+    s_probe.at[chan] = t1;
+    s_probe.want[chan] = true;
+  }
+  if (!s_probe.started) {
+    s_probe.started = true;
+    std::thread(probe_refresher).detach();
+  }
+  return result;
+}
+} // namespace
+
 extern "C" {
 
 AuroraCardType aurora_card_get_type(const s32 channel) {
@@ -122,6 +261,7 @@ size_t aurora_card_get_path(const char* gameName, const AuroraCardType type, con
 }
 
 bool aurora_card_remount(const s32 channel) {
+  ProbeInvalidate probe_guard;
   if (!Initialized || channel < 0 || channel >= static_cast<s32>(CardChannels.size()) ||
       CardChannels[channel] == nullptr || cardPaths[channel].empty()) {
     return false;
@@ -163,6 +303,7 @@ size_t aurora_card_raw_extract(const char* imagePath, const char* game, const ch
 }
 
 bool aurora_card_raw_insert(const char* imagePath, const void* gci, const size_t size, const bool replace) {
+  ProbeInvalidate probe_guard;
   if (imagePath == nullptr) {
     return false;
   }
@@ -187,6 +328,7 @@ bool aurora_card_raw_insert(const char* imagePath, const void* gci, const size_t
 }
 
 bool aurora_card_raw_delete(const char* imagePath, const char* game, const char* maker, const char* fileName) {
+  ProbeInvalidate probe_guard;
   if (imagePath == nullptr || game == nullptr || maker == nullptr || fileName == nullptr) {
     return false;
   }
@@ -238,6 +380,7 @@ void CopyDolphinStatsToKabu(aurora::card::CardStat& kabuStats, const CARDStat* s
 }
 
 void CARDDetectDolphin(const s32 chan) {
+  ProbeInvalidate probe_guard;
   if (Initialized) {
     Log.fatal("CARDDetectDolphin() called after CARDInit()!");
   }
@@ -267,6 +410,7 @@ void CARDDetectDolphin(const s32 chan) {
 }
 
 void CARDSetBasePath(const char* path, const s32 chan) {
+  ProbeInvalidate probe_guard;
   if (Initialized) {
     Log.fatal("CARDSetBasePath() called after CARDInit()!");
   }
@@ -300,6 +444,7 @@ void CARDSetBasePath(const char* path, const s32 chan) {
 void CARDSetLoadType(CARDFileType type) { SelectedFileType = type; }
 
 void CARDInit(const char* game, const char* maker) {
+  ProbeInvalidate probe_guard;
   if (Initialized) {
     return;
   }
@@ -431,6 +576,7 @@ s32 CARDCheckExAsync(const s32 chan, s32* xferBytes [[maybe_unused]], const CARD
 }
 
 s32 CARDCreate(const s32 chan, const char* fileName, const u32 size, CARDFileInfo* fileInfo) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -462,6 +608,7 @@ s32 CARDCreateAsync(const s32 chan, const char* fileName, const u32 size, CARDFi
 }
 
 s32 CARDDelete(const s32 chan, const char* fileName) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -492,6 +639,7 @@ s32 CARDDeleteAsync(const s32 chan, const char* fileName, const CARDCallback cal
 }
 
 s32 CARDFastDelete(const s32 chan, const s32 fileNo) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -540,6 +688,7 @@ s32 CARDFastOpen(const s32 chan, const s32 fileNo, CARDFileInfo* fileInfo) {
 }
 
 s32 CARDFormat(s32 chan) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -676,6 +825,7 @@ s32 CARDGetXferredBytes(const s32 chan) {
 }
 // these two funcs are out of scope for aurora::card. stubbed for now
 s32 CARDMount(const s32 chan, void* workArea [[maybe_unused]], CARDCallback detachCallback [[maybe_unused]]) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -684,6 +834,7 @@ s32 CARDMount(const s32 chan, void* workArea [[maybe_unused]], CARDCallback deta
 }
 s32 CARDMountAsync(const s32 chan, void* workArea [[maybe_unused]], const CARDCallback detachCallback [[maybe_unused]],
                    const CARDCallback attachCallback [[maybe_unused]]) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -718,9 +869,7 @@ BOOL CARDProbe(const s32 chan) {
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
-  const auto& card = GET_CARD(chan);
-
-  aurora::card::ProbeResults probeData = card->probeCardFile(cardPaths[chan]);
+  const aurora::card::ProbeResults probeData = probe_card(chan);
   return probeData.x0_error != aurora::card::ECardResult::NOCARD ? TRUE : FALSE;
 }
 
@@ -728,10 +877,8 @@ s32 CARDProbeEx(const s32 chan, s32* memSize, s32* sectorSize) {
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
-  const auto& card = GET_CARD(chan);
-
   // ReSharper disable once CppUseStructuredBinding
-  const aurora::card::ProbeResults probeData = card->probeCardFile(cardPaths[chan]);
+  const aurora::card::ProbeResults probeData = probe_card(chan);
   if (memSize != nullptr) {
     *memSize = probeData.x4_cardSize;
   }
@@ -743,6 +890,7 @@ s32 CARDProbeEx(const s32 chan, s32* memSize, s32* sectorSize) {
 }
 
 s32 CARDRename(const s32 chan, const char* oldName, const char* newName) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -825,6 +973,7 @@ s32 CARDSetStatusAsync(const s32 chan, const s32 fileNo, const CARDStat* stat, c
 }
 
 s32 CARDUnmount(const s32 chan) {
+  ProbeInvalidate probe_guard;
   if (chan < 0 || chan >= 2) {
     return CARD_RESULT_FATAL_ERROR;
   }
@@ -876,7 +1025,8 @@ s32 CARDRead(const CARDFileInfo* fileInfo, void* addr, s32 length, const s32 off
   auto res = card->fileRead(handle, addr, length);
 
   if (res != aurora::card::ECardResult::READY)
-    Log.error("Failed to read {} bytes from card", length);
+    Log.error("Failed to read {} bytes from card (chan {} file {} offset {} result {})", length, fileInfo->chan,
+              fileInfo->fileNo, offset, static_cast<int>(res));
 
   return static_cast<s32>(res);
 }

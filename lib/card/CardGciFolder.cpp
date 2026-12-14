@@ -4,6 +4,8 @@
 #include <cstring>
 
 #include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_log.h>
+#include <SDL3/SDL_timer.h>
 
 #include <filesystem>
 #include "../io.hpp"
@@ -326,13 +328,23 @@ ECardResult CardGciFolder::fileRead(FileHandle& fh, void* dst, size_t size) {
     if (fh.offset < 0 || static_cast<size_t>(fh.offset) > dataSize || size > dataSize - fh.offset) {
       return ECardResult::LIMIT;
     }
-    FileIO fileIO(m_folderPath / file->filename);
-    if (fileIO) {
-      if (fileIO.fileRead(dst, size, sizeof(File) + fh.offset))
+    // A read that fails once is retried a few times (short wait, fresh open) before reporting an I/O error.
+    // Seen on a handheld right after a save; in a lockstep/rollback session one device failing a read that
+    // its peer completes takes the two games down different paths.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      FileIO fileIO(m_folderPath / file->filename);
+      if (fileIO && fileIO.fileRead(dst, size, sizeof(File) + fh.offset)) {
+        if (attempt > 0)
+          SDL_Log("[aurora::card] read of %zu bytes succeeded on retry %d", size, attempt);
         return ECardResult::READY;
-      return ECardResult::IOERROR;
+      }
+      SDL_Log("[aurora::card] read attempt %d of %zu bytes at %lld into %p failed: %s", attempt, size,
+              static_cast<long long>(sizeof(File) + fh.offset), dst, SDL_GetError());
+      if (!fileIO && attempt == 4)
+        return ECardResult::NOFILE;
+      SDL_Delay(2u << attempt);
     }
-    return ECardResult::NOFILE;
+    return ECardResult::IOERROR;
   }
 
   return ECardResult::NOCARD;
