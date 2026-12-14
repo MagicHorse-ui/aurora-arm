@@ -338,6 +338,19 @@ AuroraWindowSize aurora_get_window_size();
  *  render size, as renderScale now also accepts); the resize is deferred to the event thread. */
 void aurora_set_render_scale(int32_t scale);
 
+/** Pipeline pre-warm by tag (AURORA_STAGE_PREWARM=1, or =record to only note). While a tag is set (e.g. the
+ *  stage in play; 0 = none), every pipeline drawn is noted under it in <cache>/stage_prewarm.bin. Fighter bits
+ *  38-63 of the record mask are set from aurora_pipeline_prewarm_fighters. */
+void aurora_pipeline_set_tag(uint32_t tag);
+/** Builds every pipeline noted for this tag (and for the fighters set below), blocking, unless queue-only mode
+ *  is on: then it only queues them and aurora_pipeline_prewarm_step builds them within a time budget per call. */
+size_t aurora_pipeline_prewarm(uint32_t tag);
+void aurora_pipeline_prewarm_queue_only(bool on);
+/** Returns true while queued pipelines are left; *done / *total = progress (for a loading screen). */
+bool aurora_pipeline_prewarm_step(double budget_ms, size_t* done, size_t* total);
+/** Fighter bits (bit n = fighter n) the next prewarm also builds, and the bits new notes get. */
+void aurora_pipeline_prewarm_fighters(uint64_t prewarm_bits, uint64_t record_bits);
+
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 float aurora_get_timescale();

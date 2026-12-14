@@ -53,6 +53,12 @@ uint64_t evicted_pipeline_count() noexcept;
 // Renderer time accounting (AuroraConfig::renderStats): time and count of blocking pipeline waits.
 uint64_t pipeline_wait_ns() noexcept;
 uint64_t pipeline_wait_count() noexcept;
+// Stage pre-warm (AURORA_STAGE_PREWARM; C API in aurora.h): tag = stage id while a stage is in play (0 = none).
+void set_pipeline_tag(uint32_t tag) noexcept;
+size_t prewarm_stage(uint32_t tag) noexcept;
+void prewarm_set_queue_only(bool on) noexcept;
+bool prewarm_step(double budgetMs, size_t* done, size_t* total) noexcept;
+void prewarm_set_fighters(uint64_t prewarmBits, uint64_t recordBits) noexcept;
 
 namespace detail::testing {
 // Queues new pipelines instead of creating them, for host tests that record frames without a GPU device.

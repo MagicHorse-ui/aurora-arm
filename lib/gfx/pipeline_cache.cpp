@@ -93,11 +93,10 @@ static bool g_hasPipelineThread = false;
 static bool g_suppressPipelineCreation = false;
 static size_t g_pipelinesPerFrame = 0;
 // For synchronous pipeline fallback (OpenGL)
-#ifdef NDEBUG
-constexpr size_t BuildPipelinesPerFrame = 5;
-#else
-constexpr size_t BuildPipelinesPerFrame = 1;
-#endif
+// In synchronous mode (no pipeline thread, AURORA_PIPELINE_SYNC=1) every pipeline a frame needs is built before
+// the frame is drawn, instead of 5 per frame with the rest of the draws skipped (skipped draws showed as missing
+// fighters and stage parts for a frame). With a pipeline thread both budget checks are never reached.
+#define BuildPipelinesPerFrame (g_hasPipelineThread ? size_t{5} : size_t{4095})
 static std::thread g_pipelineThread;
 static std::atomic_bool g_pipelineThreadEnd = false;
 static std::condition_variable g_pipelineQueueCv;
@@ -125,6 +124,7 @@ static std::atomic<uint64_t> g_evictedPipelines{0};
 static absl::flat_hash_map<PipelineRef, CachedPipeline> g_retiredPipelines;
 static std::vector<std::pair<PipelineRef, CompiledPipeline>> g_releasedPipelines;
 static size_t g_preloadedPipelines = 0;
+static size_t pipeline_preload_max(size_t cacheMax);
 static std::atomic_bool g_gpuCachePrunePending = false;
 
 static sqlite3* g_pipelineCacheDb = nullptr;
@@ -632,15 +632,22 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
   return runtimeKey;
 }
 
+// Stage pre-warm, see the block at the end of this file.
+static void stage_prewarm_note(PipelineRef runtimeKey, ShaderType type, const gx::PipelineConfig* gxConfig,
+                               const clear::PipelineConfig* clearConfig, const RenderTargetLayout& layout,
+                               PipelinePriority priority) noexcept;
+
 static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
                                     PipelinePriority priority) {
   const auto runtimeKey = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(type)));
+  stage_prewarm_note(runtimeKey, type, &config, nullptr, layout, priority);
   return find_pipeline_impl(runtimeKey, [config, layout] { return create_pipeline(config, layout); }, priority);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
                                     const RenderTargetLayout& layout, PipelinePriority priority) {
   const auto runtimeKey = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(type)));
+  stage_prewarm_note(runtimeKey, type, nullptr, &config, layout, priority);
   return find_pipeline_impl(
       runtimeKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; }, priority);
 }
@@ -1148,8 +1155,9 @@ static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersio
   size_t acceptedRows = 0;
   // Rows come oldest first use first (boot, menus, then whatever later sessions reached); with a bounded cache
   // only that head is built ahead of time and the rest compiles when a scene asks for it.
-  const size_t preloadMax = g_pipelineCacheMax - g_pipelineCacheMax / 8;
-  while ((g_pipelineCacheMax == 0 || g_preloadedPipelines < preloadMax) &&
+  const size_t preloadMax = pipeline_preload_max(g_pipelineCacheMax);
+  const bool preloadBounded = g_pipelineCacheMax != 0 || std::getenv("AURORA_PIPELINE_PRELOAD_MAX") != nullptr;
+  while ((!preloadBounded || g_preloadedPipelines < preloadMax) &&
          (ret = sqlite3_step(g_pipelineCacheLoadStmt)) == SQLITE_ROW) {
     const auto* configBlob = static_cast<const uint8_t*>(sqlite3_column_blob(g_pipelineCacheLoadStmt, 0));
     const auto configSize = sqlite3_column_bytes(g_pipelineCacheLoadStmt, 0);
@@ -1278,6 +1286,28 @@ static bool synchronous_pipeline_compilation() {
 // AURORA_PIPELINE_CACHE_MAX=<count> (0 = unbounded); unset, the bound follows the device's RAM like the texture
 // budget does. 448 pipelines are ~200 MB on Mali, which with the 64 MB texture budget leaves a ~1 GB handheld
 // a few hundred MB free; a Melee match uses 100-200.
+// AURORA_PIPELINE_PRELOAD_MAX=<count> caps how many database rows are built ahead of time
+// (rows come oldest first use first: boot, menus). Unset = 7/8 of the cache bound as before. With the stage prewarm
+// on, the startup preload otherwise fills the cache with every stage a past session reached, and the prewarmed stage
+// then no longer fits (Melee Corneria on a 1 GB handheld: 534 live / 203 evicted at a bound of 448).
+// With the stage prewarm on and no AURORA_PIPELINE_PRELOAD_MAX, the preload takes a third of the bound instead, so
+// the prewarm has room (at 7/8 the preload alone reached the prewarm's room limit and it built nothing).
+static size_t pipeline_preload_max(size_t cacheMax) {
+  size_t preloadMax = cacheMax - cacheMax / 8;
+  if (const char* pw = std::getenv("AURORA_STAGE_PREWARM"); pw != nullptr && *pw != '\0' && std::strcmp(pw, "0") != 0 &&
+                                                            std::getenv("AURORA_PIPELINE_PRELOAD_MAX") == nullptr) {
+    preloadMax = cacheMax / 3;
+  }
+  if (const char* value = std::getenv("AURORA_PIPELINE_PRELOAD_MAX")) {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (end != value && (cacheMax == 0 || parsed < preloadMax)) {
+      preloadMax = static_cast<size_t>(parsed);
+    }
+  }
+  return preloadMax;
+}
+
 static size_t pipeline_cache_max() {
   if (const char* value = std::getenv("AURORA_PIPELINE_CACHE_MAX")) {
     char* end = nullptr;
@@ -1323,7 +1353,7 @@ void rebuild_pipeline_cache() {
   // A bounded cache builds only the head ahead of time, like the database preload: every configuration this
   // session has seen would otherwise be compiled at once when the layout changes.
   if (g_pipelineCacheMax != 0) {
-    const size_t preloadMax = g_pipelineCacheMax - g_pipelineCacheMax / 8;
+    const size_t preloadMax = pipeline_preload_max(g_pipelineCacheMax);
     if (known.size() > preloadMax) {
       known.resize(preloadMax);
     }
@@ -1371,8 +1401,11 @@ void initialize_pipeline_cache() {
   rebuild_pipeline_cache();
   // The prune drops every Dawn cache blob the preload did not touch. A truncated preload leaves the blobs of
   // the pipelines that compile on demand later untouched, and those must stay warm.
+  // A preload cap (AURORA_PIPELINE_PRELOAD_MAX) counts as truncated too: the rows it skipped keep their blobs.
   const bool preloadTruncated =
-      g_pipelineCacheMax != 0 && g_preloadedPipelines >= g_pipelineCacheMax - g_pipelineCacheMax / 8;
+      (g_pipelineCacheMax != 0 && g_preloadedPipelines >= g_pipelineCacheMax - g_pipelineCacheMax / 8) ||
+      (std::getenv("AURORA_PIPELINE_PRELOAD_MAX") != nullptr &&
+       g_preloadedPipelines >= pipeline_preload_max(g_pipelineCacheMax));
   if (!g_pipelineCacheBroken && loadedCount > 0 && !preloadTruncated) {
     g_gpuCachePrunePending = true;
   }
@@ -1500,5 +1533,425 @@ size_t live_pipeline_count() noexcept {
 }
 
 uint64_t evicted_pipeline_count() noexcept { return g_evictedPipelines.load(std::memory_order_relaxed); }
+
+// ---- Stage pre-warm ----
+// The pipeline database only keeps the configurations; with a bounded cache (448 on 1 GB) only the oldest 7/8 are
+// built at launch, so a stage's own pipelines compile in the middle of its first fight (on a Cortex-A53 / Mali-G31
+// handheld: 4-20 fps windows, a 238 ms frame).
+// AURORA_STAGE_PREWARM=1: while a stage is in play (aurora_pipeline_set_tag(stage)), every pipeline a frame asks for
+// is noted with that tag (the exact configuration and target layout), kept in <cache>/stage_prewarm.bin. When a
+// fight on that stage loads, aurora_pipeline_prewarm(stage) builds all of them before the first frame (the game's
+// loading screen stays up meanwhile). Online the other players wait for it (lockstep), so the fight starts once
+// every device is ready. =record notes only; unset / 0: nothing runs.
+namespace {
+struct TaggedPipeline {
+  uint64_t mask = 0;
+  ShaderType type = ShaderType::GX;
+  RenderTargetLayout layout{};
+  gx::PipelineConfig gx{};
+  clear::PipelineConfig clear{};
+};
+constexpr uint32_t PrewarmFileVersion = 1;
+std::mutex g_prewarmMutex;
+absl::flat_hash_map<PipelineRef, TaggedPipeline> g_prewarmTagged;
+std::atomic<uint32_t> g_prewarmTag{0};
+PipelineRef g_prewarmLastKey = 0;
+bool g_prewarmLoaded = false;
+bool g_prewarmDirty = false;
+// Fighter tags. Mask bits 38..63 = fighter kinds 0..25 (CSS ids); stage tags stay below 38 (Melee's stage kinds
+// used in play are 2..32). prewarm_set_fighters() sets which fighters the next prewarm also loads (every noted
+// pipeline of those fighters, from any stage) and which fighter bits new notes get (moveset-tour recording).
+constexpr uint32_t FighterBitBase = 38;
+std::atomic<uint64_t> g_prewarmRecordExtra{0};
+uint64_t g_prewarmFighters = 0;
+
+int prewarm_mode() noexcept {
+  static const int mode = [] {
+    const char* v = std::getenv("AURORA_STAGE_PREWARM");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0) {
+      return 0;
+    }
+    return std::strcmp(v, "record") == 0 ? 1 : 2;
+  }();
+  return mode;
+}
+
+std::string prewarm_path() {
+  return io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "stage_prewarm.bin");
+}
+
+struct PrewarmHeader {
+  char magic[4];
+  uint32_t version, gxVersion, clearVersion, recordSize, count;
+};
+struct PrewarmRecord {
+  PipelineRef key;
+  uint64_t mask;
+  uint32_t type;
+  uint32_t pad;
+  RenderTargetLayout layout;
+  gx::PipelineConfig gx;
+  clear::PipelineConfig clear;
+};
+
+// g_prewarmMutex held.
+void prewarm_load_locked() {
+  if (g_prewarmLoaded) {
+    return;
+  }
+  g_prewarmLoaded = true;
+  std::FILE* f = std::fopen(prewarm_path().c_str(), "rb");
+  if (f == nullptr) {
+    return;
+  }
+  PrewarmHeader h{};
+  if (std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, "CSPW", 4) == 0 && h.version == PrewarmFileVersion &&
+      h.gxVersion == gx::GXPipelineConfigVersion && h.clearVersion == clear::ClearPipelineConfigVersion &&
+      h.recordSize == sizeof(PrewarmRecord) && h.count < 100000) {
+    PrewarmRecord r;
+    for (uint32_t i = 0; i < h.count && std::fread(&r, sizeof r, 1, f) == 1; ++i) {
+      auto& t = g_prewarmTagged[r.key];
+      t.mask |= r.mask;
+      t.type = static_cast<ShaderType>(r.type);
+      t.layout = r.layout;
+      t.gx = r.gx;
+      t.clear = r.clear;
+    }
+    std::fprintf(stderr, "[stage-prewarm] loaded %zu noted pipelines\n", g_prewarmTagged.size());
+  } else {
+    std::fprintf(stderr, "[stage-prewarm] %s is from another build: starting a new one\n", prewarm_path().c_str());
+  }
+  std::fclose(f);
+}
+
+// g_prewarmMutex held.
+void prewarm_save_locked() {
+  if (!g_prewarmDirty) {
+    return;
+  }
+  const auto path = prewarm_path();
+  const auto tmp = path + ".tmp";
+  std::FILE* f = std::fopen(tmp.c_str(), "wb");
+  if (f == nullptr) {
+    return;
+  }
+  PrewarmHeader h{{'C', 'S', 'P', 'W'},
+                  PrewarmFileVersion,
+                  gx::GXPipelineConfigVersion,
+                  clear::ClearPipelineConfigVersion,
+                  static_cast<uint32_t>(sizeof(PrewarmRecord)),
+                  static_cast<uint32_t>(g_prewarmTagged.size())};
+  bool ok = std::fwrite(&h, sizeof h, 1, f) == 1;
+  for (const auto& [key, t] : g_prewarmTagged) {
+    PrewarmRecord r{};
+    r.key = key;
+    r.mask = t.mask;
+    r.type = static_cast<uint32_t>(t.type);
+    r.layout = t.layout;
+    r.gx = t.gx;
+    r.clear = t.clear;
+    ok = ok && std::fwrite(&r, sizeof r, 1, f) == 1;
+  }
+  ok = std::fclose(f) == 0 && ok;
+  if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) {
+    g_prewarmDirty = false;
+  } else {
+    std::remove(tmp.c_str());
+  }
+}
+} // namespace
+
+// Set while the prewarm itself builds a noted pipeline. Those builds must not add the
+// current stage or fighter tags: a stage's prewarm used to stamp every fighter-only record with that stage, and a
+// moveset tour's prewarm stamped every FD record with the touring fighter (one Battlefield list got 658 false tags).
+static thread_local bool t_prewarmBuilding = false;
+
+static void stage_prewarm_note(PipelineRef runtimeKey, ShaderType type, const gx::PipelineConfig* gxConfig,
+                               const clear::PipelineConfig* clearConfig, const RenderTargetLayout& layout,
+                               PipelinePriority priority) noexcept {
+  if (t_prewarmBuilding) {
+    return;
+  }
+  const uint32_t tag = g_prewarmTag.load(std::memory_order_relaxed);
+  if (tag == 0 || priority == PipelinePriority::Background || prewarm_mode() == 0) {
+    return;
+  }
+  if (gxConfig != nullptr) {
+    // Sprite accumulation variants draw into the sprite pass; they are built when a segment asks for them.
+    if constexpr (requires { gxConfig->shaderConfig.spriteAccumulate; }) {
+      if (gxConfig->shaderConfig.spriteAccumulate) {
+        return;
+      }
+    }
+  }
+  std::lock_guard lock{g_prewarmMutex};
+  if (runtimeKey == g_prewarmLastKey) {
+    return;
+  }
+  g_prewarmLastKey = runtimeKey;
+  const uint64_t bit = (1ull << (tag & 63)) | g_prewarmRecordExtra.load(std::memory_order_relaxed);
+  auto [it, inserted] = g_prewarmTagged.try_emplace(runtimeKey);
+  if (!inserted && (it->second.mask & bit) == bit) {
+    return;
+  }
+  auto& t = it->second;
+  t.mask |= bit;
+  if (inserted) {
+    t.type = type;
+    t.layout = layout;
+    if (gxConfig != nullptr) {
+      t.gx = *gxConfig;
+    }
+    if (clearConfig != nullptr) {
+      t.clear = *clearConfig;
+    }
+  }
+  g_prewarmDirty = true;
+}
+
+void set_pipeline_tag(uint32_t tag) noexcept {
+  if (prewarm_mode() == 0) {
+    return;
+  }
+  tag = tag < FighterBitBase ? tag : 0;
+  std::lock_guard lock{g_prewarmMutex};
+  prewarm_load_locked();
+  const uint32_t old = g_prewarmTag.exchange(tag, std::memory_order_relaxed);
+  g_prewarmLastKey = 0;
+  if (old != 0 && old != tag) {
+    prewarm_save_locked(); // a stage just ended: keep what it used
+  }
+}
+
+// The stage prewarm is split into a queue and steps, so the game can show a
+// loading screen and hold the fight until every noted pipeline is built. prewarm_stage() keeps its old
+// blocking behaviour unless queue-only mode is set (prewarm_set_queue_only(true)); then it only fills the
+// queue and prewarm_step() builds from it for up to a time budget per call.
+namespace {
+std::vector<TaggedPipeline> g_pwQueue;
+size_t g_pwQueueDone = 0, g_pwQueueTotal = 0;
+uint32_t g_pwQueueTag = 0;
+bool g_pwQueueOnly = false;
+std::chrono::steady_clock::time_point g_pwQueueStart;
+double g_pwQueueMaxSeconds = 90.0;
+} // namespace
+
+void prewarm_set_queue_only(bool on) noexcept { g_pwQueueOnly = on; }
+
+static bool prewarm_build_one(const TaggedPipeline& t) {
+  struct Guard {
+    Guard() { t_prewarmBuilding = true; }
+    ~Guard() { t_prewarmBuilding = false; }
+  } guard;
+  if (t.type == ShaderType::GX) {
+    resolve_pipeline(ShaderType::GX, t.gx, t.layout, PipelinePriority::Blocking);
+  } else if (t.type == ShaderType::Clear) {
+    resolve_pipeline(ShaderType::Clear, t.clear, t.layout, PipelinePriority::Blocking);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+void prewarm_set_fighters(uint64_t prewarmBits, uint64_t recordBits) noexcept {
+  const uint64_t fighterMask = ~((1ull << FighterBitBase) - 1);
+  std::lock_guard lock{g_prewarmMutex};
+  g_prewarmFighters = prewarmBits & fighterMask;
+  g_prewarmRecordExtra.store(recordBits & fighterMask, std::memory_order_relaxed);
+  g_prewarmLastKey = 0;
+}
+
+size_t prewarm_stage(uint32_t tag) noexcept {
+  if (prewarm_mode() == 0 || tag == 0 || tag >= FighterBitBase) {
+    return 0;
+  }
+  std::vector<TaggedPipeline> todo;
+  std::vector<int> rank; // 0 = this stage and a fighter in the match, 1 = stage only, 2 = fighter only
+  size_t live = 0;
+  size_t fighterLive = 0;
+  size_t generic = 0;
+  int threshold = 0;
+  {
+    std::lock_guard lock{g_prewarmMutex};
+    prewarm_load_locked();
+    // Pseudo stage 1 = the results screen; its records are built with every fight's stage.
+    const uint64_t bit = (1ull << tag) | (tag >= 2 ? 2ull : 0ull);
+    const uint64_t fighters = g_prewarmFighters;
+    const uint64_t fighterMask = ~((1ull << FighterBitBase) - 1);
+    // A moveset tour (recording every fighter's moves) tags every pipeline drawn while that fighter played, so most
+    // tagged records (FD's stage, the opponent, HUD) carry nearly every fighter's bit. Only a record tagged by few
+    // fighters is that fighter's own move. Fighter-only records (not noted on this stage) are kept when their
+    // fighter-bit count is at most max(2, recorded fighters / 4); AURORA_PREWARM_FIGHTER_SPECIFIC=<n> sets it
+    // (0 = keep all). Generic records are neither built nor stamped.
+    if (fighters != 0) {
+      uint64_t recorded = 0;
+      for (const auto& [key, t] : g_prewarmTagged)
+        recorded |= t.mask & fighterMask;
+      threshold = std::max(2, __builtin_popcountll(recorded) / 4);
+      if (const char* v = std::getenv("AURORA_PREWARM_FIGHTER_SPECIFIC")) {
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end != v && parsed >= 0 && parsed <= 26)
+          threshold = parsed == 0 ? 64 : static_cast<int>(parsed);
+      }
+    }
+    for (const auto& [key, t] : g_prewarmTagged) {
+      if ((t.mask & (bit | fighters)) == 0) {
+        continue;
+      }
+      const bool inStage = (t.mask & bit) != 0;
+      const bool inFighter = (t.mask & fighters) != 0;
+      if (!inStage && __builtin_popcountll(t.mask & fighterMask) > threshold) {
+        ++generic;
+        continue;
+      }
+      std::lock_guard plock{g_pipelineMutex};
+      if (g_pipelines.contains(key)) {
+        // Already built: stamp it as used so the sweep does not retire it before the fight.
+        g_pipelines[key].lastUsedTick = g_pipelineTick.load(std::memory_order_relaxed);
+        ++live;
+        if (!inStage)
+          ++fighterLive;
+        continue;
+      }
+      todo.push_back(t);
+      rank.push_back(inStage && inFighter ? 0 : inStage ? 1 : 2);
+    }
+    if (fighters != 0) {
+      // Stage pipelines first (every match on this stage needs them), then this match's fighters' own moves.
+      std::vector<size_t> order(todo.size());
+      for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rank[a] < rank[b]; });
+      std::vector<TaggedPipeline> sorted;
+      sorted.reserve(todo.size());
+      size_t counts[3] = {0, 0, 0};
+      for (size_t i : order) {
+        sorted.push_back(todo[i]);
+        ++counts[rank[i]];
+      }
+      todo = std::move(sorted);
+      // Fighter-only records never push the cache past its room (the sweep would retire this stage's pipelines
+      // mid-fight), and at most AURORA_PREWARM_FIGHTER_MAX (default 160) per match.
+      size_t fighterMax = 160;
+      if (const char* v = std::getenv("AURORA_PREWARM_FIGHTER_MAX")) {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(v, &end, 10);
+        if (end != v)
+          fighterMax = static_cast<size_t>(parsed);
+      }
+      if (g_pipelineCacheMax != 0) {
+        const size_t target = g_pipelineCacheMax - g_pipelineCacheMax / 8;
+        const size_t used = live_pipeline_count() + counts[0] + counts[1];
+        fighterMax = std::min(fighterMax, used < target ? target - used : size_t{0});
+      }
+      const size_t fighterKept = std::min(counts[2], fighterMax);
+      todo.resize(counts[0] + counts[1] + fighterKept);
+      std::fprintf(stderr,
+                   "[stage-prewarm] stage %u + fighters 0x%llx: missing %zu stage+fighter, %zu stage only, "
+                   "%zu fighter only (%zu kept, %zu live, %zu generic skipped, specific <= %d fighters)\n",
+                   tag, static_cast<unsigned long long>(fighters >> FighterBitBase), counts[0], counts[1], counts[2],
+                   fighterKept, fighterLive, generic, threshold);
+    }
+  }
+  if (prewarm_mode() == 1) {
+    std::fprintf(stderr, "[stage-prewarm] stage %u: %zu noted (%zu live), record mode: nothing built\n", tag,
+                 todo.size() + live, live);
+    return 0;
+  }
+  double maxSeconds = 90.0;
+  if (const char* v = std::getenv("AURORA_STAGE_PREWARM_MAX_S")) {
+    const double d = std::atof(v);
+    if (d >= 1.0 && d <= 600.0) {
+      maxSeconds = d;
+    }
+  }
+  // Never build past the cache's room. Past the bound, the sweep retires whatever has been
+  // idle for 600 frames, so an over-full prewarm only turns into in-fight rebuilds (560 ms frames on Corneria).
+  // Room = the sweep's target (7/8 of the bound) minus what is live now; AURORA_STAGE_PREWARM_CAP=<n> overrides
+  // (0 = no cap).
+  size_t cap = SIZE_MAX;
+  if (g_pipelineCacheMax != 0) {
+    const size_t target = g_pipelineCacheMax - g_pipelineCacheMax / 8;
+    const size_t liveNow = live_pipeline_count();
+    cap = liveNow < target ? target - liveNow : 0;
+  }
+  if (const char* v = std::getenv("AURORA_STAGE_PREWARM_CAP")) {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(v, &end, 10);
+    if (end != v) {
+      cap = parsed == 0 ? SIZE_MAX : static_cast<size_t>(parsed);
+    }
+  }
+  if (g_pwQueueOnly) {
+    if (todo.size() > cap) {
+      std::fprintf(stderr, "[stage-prewarm] stage %u: cache room cap %zu reached\n", tag, cap);
+      todo.resize(cap);
+    }
+    g_pwQueue = std::move(todo);
+    g_pwQueueDone = 0;
+    g_pwQueueTotal = g_pwQueue.size();
+    g_pwQueueTag = tag;
+    g_pwQueueMaxSeconds = maxSeconds;
+    g_pwQueueStart = std::chrono::steady_clock::now();
+    std::fprintf(stderr,
+                 "[stage-prewarm] stage %u: %zu missing pipelines queued for the loading screen (%zu already live)\n",
+                 tag, g_pwQueueTotal, live);
+    return 0;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  size_t built = 0;
+  for (const auto& t : todo) {
+    if (built >= cap) {
+      std::fprintf(stderr, "[stage-prewarm] stage %u: cache room cap %zu reached\n", tag, cap);
+      break;
+    }
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() > maxSeconds) {
+      break;
+    }
+    if (!prewarm_build_one(t)) {
+      continue;
+    }
+    ++built;
+  }
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  std::fprintf(stderr,
+               "[stage-prewarm] stage %u: built %zu of %zu missing pipelines in %.0f ms (%zu already live, "
+               "%zu live now)\n",
+               tag, built, todo.size(), ms, live, live_pipeline_count());
+  return built;
+}
+
+// Builds queued pipelines for up to budgetMs. Returns true while work is left; *done / *total = progress.
+bool prewarm_step(double budgetMs, size_t* done, size_t* total) noexcept {
+  const auto stepStart = std::chrono::steady_clock::now();
+  while (g_pwQueueDone < g_pwQueue.size()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - g_pwQueueStart).count() > g_pwQueueMaxSeconds) {
+      g_pwQueueDone = g_pwQueue.size(); // out of time: the rest compiles on first use
+      break;
+    }
+    if (std::chrono::duration<double, std::milli>(now - stepStart).count() >= budgetMs) {
+      break;
+    }
+    prewarm_build_one(g_pwQueue[g_pwQueueDone++]);
+  }
+  if (done)
+    *done = g_pwQueueDone;
+  if (total)
+    *total = g_pwQueueTotal;
+  if (g_pwQueueDone >= g_pwQueue.size() && !g_pwQueue.empty()) {
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_pwQueueStart).count();
+    std::fprintf(stderr,
+                 "[stage-prewarm] stage %u: built %zu queued pipelines in %.0f ms behind the loading screen "
+                 "(%zu live now)\n",
+                 g_pwQueueTag, g_pwQueueTotal, ms, live_pipeline_count());
+    g_pwQueue.clear();
+    g_pwQueue.shrink_to_fit();
+    return false;
+  }
+  return !g_pwQueue.empty();
+}
 
 } // namespace aurora::gfx

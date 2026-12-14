@@ -632,6 +632,15 @@ AuroraWindowSize aurora_get_window_size() {
   return aurora::window::get_sdl_window() != nullptr ? aurora::window::get_window_size() : AuroraWindowSize{};
 }
 void aurora_set_render_scale(int32_t scale) { aurora::window::set_render_scale_override(scale); }
+void aurora_pipeline_set_tag(uint32_t tag) { aurora::gfx::set_pipeline_tag(tag); }
+size_t aurora_pipeline_prewarm(uint32_t tag) { return aurora::gfx::prewarm_stage(tag); }
+void aurora_pipeline_prewarm_queue_only(bool on) { aurora::gfx::prewarm_set_queue_only(on); }
+bool aurora_pipeline_prewarm_step(double budget_ms, size_t* done, size_t* total) {
+  return aurora::gfx::prewarm_step(budget_ms, done, total);
+}
+void aurora_pipeline_prewarm_fighters(uint64_t prewarm_bits, uint64_t record_bits) {
+  aurora::gfx::prewarm_set_fighters(prewarm_bits, record_bits);
+}
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {
