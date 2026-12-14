@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <list>
 #include <optional>
 #include <utility>
@@ -834,7 +835,127 @@ size_t tlut_source_size(u16 numEntries) noexcept { return static_cast<size_t>(nu
 // when the game frees a texture and reuses its address for different image data (so an icon/glyph no
 // longer aliases another's cached GPU texture -> no flashing/swapping, and no colliding id resolving
 // to a stale/empty texture -> no black floor).
+static uint64_t content_fingerprint_full(const void* data, size_t bytes) noexcept;
+
+// Texture-hash memo (opt-in). Melee re-inits ~268 texture objects a frame and each one hashed its whole image
+// (28.7% of the main thread on Venom on a Cortex-A53 handheld). Memo keyed by (pointer, size); every call compares an
+// 18-word sample of the image with the stored one; the full hash runs again when the sample differs, the key is new,
+// or the entry is older than MELEE_TEXHASH_MS (250). Images under 4 KiB and over 1 MiB take the original path.
+// MELEE_TEXHASH=1 on | log (stats every 10 s) | verify (full hash always returned, counts memo misses) | 0 off.
+// Trade-off: an image rewritten in place where none of the 18 sampled words changes keeps its old hash for up to
+// MELEE_TEXHASH_MS; "verify" counts how often that happens (0 in our Melee runs).
+namespace texhash {
+struct Entry {
+  const void* ptr;
+  size_t size;
+  uint64_t sample, full, when;
+};
+constexpr size_t Slots = 4096;
+struct Settings {
+  int mode = 0; // 1 on, 2 log, 3 verify
+  uint64_t maxAgeNs = 250000000ull;
+  Settings() {
+    const char* m = std::getenv("MELEE_TEXHASH");
+    if (m != nullptr && *m != '\0' && std::strcmp(m, "0") != 0) {
+      mode = std::strcmp(m, "log") == 0 ? 2 : std::strcmp(m, "verify") == 0 ? 3 : std::strcmp(m, "1") == 0 ? 1 : 0;
+      if (mode == 0) {
+        std::fprintf(stderr, "[texhash] unknown MELEE_TEXHASH=%s: off\n", m);
+      }
+    }
+    if (const char* ms = std::getenv("MELEE_TEXHASH_MS")) {
+      int v = 0;
+      for (const char* c = ms; *c >= '0' && *c <= '9' && v < 100000; ++c) {
+        v = v * 10 + (*c - '0');
+      }
+      if (v >= 17 && v <= 5000) {
+        maxAgeNs = static_cast<uint64_t>(v) * 1000000ull;
+      }
+    }
+    if (mode != 0) {
+      std::fprintf(stderr, "[texhash] memo on (%s), max age %llu ms\n", m,
+                   static_cast<unsigned long long>(maxAgeNs / 1000000));
+    }
+  }
+};
+const Settings& settings() {
+  static const Settings s;
+  return s;
+}
+uint64_t now_ns() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+  return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + static_cast<uint64_t>(t.tv_nsec);
+}
+uint64_t sample_of(const unsigned char* p, size_t n) {
+  uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
+  std::memcpy(&w, p, 8);
+  h = (h ^ w) * 0x100000001b3ull;
+  std::memcpy(&w, p + n - 8, 8);
+  h = (h ^ w) * 0x100000001b3ull;
+  const size_t step = (n - 8) / 17;
+  for (size_t i = 1; i <= 16; ++i) {
+    std::memcpy(&w, p + i * step, 8);
+    h = (h ^ w) * 0x100000001b3ull;
+    h ^= h >> 29;
+  }
+  return h;
+}
+struct ThreadState {
+  Entry* table = nullptr;
+  uint64_t hits = 0, full = 0, wrong = 0, lastLog = 0;
+  ~ThreadState() { std::free(table); }
+};
+thread_local ThreadState t_state;
+
+uint64_t memo(const void* data, size_t bytes) {
+  const auto& cfg = settings();
+  auto& st = t_state;
+  if (st.table == nullptr) {
+    st.table = static_cast<Entry*>(std::calloc(Slots, sizeof(Entry)));
+    if (st.table == nullptr) {
+      return XXH3_64bits(data, bytes);
+    }
+  }
+  uintptr_t k = reinterpret_cast<uintptr_t>(data) ^ (static_cast<uintptr_t>(bytes) << 7);
+  k ^= k >> 17;
+  k *= 0xed5ad4bbu;
+  k ^= k >> 11;
+  Entry& e = st.table[k & (Slots - 1)];
+  const uint64_t s = sample_of(static_cast<const unsigned char*>(data), bytes), now = now_ns();
+  if (cfg.mode >= 2 && now - st.lastLog >= 10000000000ull) {
+    st.lastLog = now;
+    std::fprintf(stderr, "[texhash] thread %p: %llu memo hits, %llu full hashes, %llu wrong%s\n",
+                 static_cast<void*>(&st), static_cast<unsigned long long>(st.hits),
+                 static_cast<unsigned long long>(st.full), static_cast<unsigned long long>(st.wrong),
+                 cfg.mode == 3 ? " (verify: full hash always returned)" : "");
+  }
+  if (e.ptr == data && e.size == bytes && e.sample == s && now - e.when < cfg.maxAgeNs) {
+    ++st.hits;
+    if (cfg.mode != 3) {
+      return e.full;
+    }
+    const uint64_t f = XXH3_64bits(data, bytes);
+    if (f != e.full) {
+      ++st.wrong;
+      e.full = f;
+      e.when = now;
+    }
+    return f;
+  }
+  ++st.full;
+  e = {data, bytes, s, XXH3_64bits(data, bytes), now};
+  return e.full;
+}
+} // namespace texhash
+
 static uint64_t content_fingerprint(const void* data, size_t bytes) noexcept {
+  if (data != nullptr && bytes >= 4096 && bytes <= (1u << 20) && texhash::settings().mode != 0) {
+    return texhash::memo(data, bytes);
+  }
+  return content_fingerprint_full(data, bytes);
+}
+
+static uint64_t content_fingerprint_full(const void* data, size_t bytes) noexcept {
   if (data == nullptr || bytes == 0) {
     return 0;
   }
